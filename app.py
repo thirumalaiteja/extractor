@@ -1,7 +1,8 @@
+import base64
 import io
+import json
 import os
 import re
-import tempfile
 import zipfile
 from copy import copy
 from datetime import datetime
@@ -10,13 +11,12 @@ import openpyxl
 import pandas as pd
 import pypdf
 import streamlit as st
+import streamlit.components.v1 as components
+from PIL import Image
 
-st.set_page_config(page_title="GO Folder Extractor", page_icon="📊", layout="wide")
+st.set_page_config(page_title="GO Folder Accumulator", page_icon="📁", layout="wide")
 
-MAX_TOTAL_MB = 2048  # 2 GB combined upload limit across all selected zip files
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 MB chunks for memory-safe streaming
-
-# Equipment columns matching the 'IOM' sheet in format.xlsx (Columns J to S -> indices 10 to 19)
+# Equipment columns matching 'IOM' sheet in format.xlsx (Columns J to S -> indices 10 to 19)
 EQUIPMENT_COLS = {
     "FCU": 10,
     "AHU": 11,
@@ -30,33 +30,22 @@ EQUIPMENT_COLS = {
     "HIWALL": 19,
 }
 
-# Regex to capture GO references like MGO2610977, RGO220273, KGO2610058
+# Regex for GO references like MGO2610977, RGO220273, KGO2610058
 GO_PATTERN = re.compile(r"\b([A-Z]{1,3}GO\d{5,10})\b", re.IGNORECASE)
 
-
-def stream_upload_to_temp_zip(uploaded_file) -> str:
-    """Streams an uploaded zip file to disk in chunks to keep memory usage low."""
-    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".zip")
-    try:
-        uploaded_file.seek(0)
-        while True:
-            chunk = uploaded_file.read(CHUNK_SIZE)
-            if not chunk:
-                break
-            tmp.write(chunk)
-        tmp.flush()
-        return tmp.name
-    except Exception:
-        tmp.close()
-        if os.path.exists(tmp.name):
-            os.remove(tmp.name)
-        raise
-    finally:
-        tmp.close()
+# Initialize session state for accumulating rows across multiple folder selections
+if "extracted_rows" not in st.session_state:
+    st.session_state.extracted_rows = []
+if "seen_go_numbers" not in st.session_state:
+    st.session_state.seen_go_numbers = set()
+if "skipped_log" not in st.session_state:
+    st.session_state.skipped_log = []
+if "processed_batches" not in st.session_state:
+    st.session_state.processed_batches = 0
 
 
 def extract_text_from_bytes(filename: str, file_bytes: bytes) -> str:
-    """Extracts text from PDF, Excel, or text files inside a folder."""
+    """Extracts text from PDF, Excel, or text files inside a selected folder."""
     ext = os.path.splitext(filename)[1].lower()
     text_chunks = []
 
@@ -64,15 +53,15 @@ def extract_text_from_bytes(filename: str, file_bytes: bytes) -> str:
         if ext == ".pdf":
             reader = pypdf.PdfReader(io.BytesIO(file_bytes))
             for page in reader.pages:
-                extracted = page.extract_text()
-                if extracted:
-                    text_chunks.append(extracted)
+                txt = page.extract_text()
+                if txt:
+                    text_chunks.append(txt)
         elif ext in [".xlsx", ".xls"]:
             xls = pd.ExcelFile(io.BytesIO(file_bytes))
             for sheet in xls.sheet_names:
                 df = pd.read_excel(xls, sheet_name=sheet, header=None)
                 text_chunks.append(df.dropna(how="all").to_string())
-        elif ext in [".txt", ".csv"]:
+        elif ext in [".txt", ".csv", ".md"]:
             text_chunks.append(file_bytes.decode("utf-8", errors="ignore"))
     except Exception:
         pass
@@ -81,14 +70,12 @@ def extract_text_from_bytes(filename: str, file_bytes: bytes) -> str:
 
 
 def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
-    """Extracts GO Reference, Project Name, Contractor Name, Consultant Name, and Unit Quantities."""
+    """Extracts GO Reference, Project Name, Consultant Name, Contractor Name, and Unit Quantities."""
     search_pool = f"{folder_name}\n{combined_text}"
 
-    # 1. Extract GO Reference(s)
     go_matches = list(dict.fromkeys([m.upper() for m in GO_PATTERN.findall(search_pool)]))
     go_number = " ".join(go_matches) if go_matches else ""
 
-    # 2. Parse Project Name & Contractor Name
     clean_folder = GO_PATTERN.sub("", folder_name).strip(" -_")
     parts = [p.strip() for p in re.split(r"\s+-\s+|_", clean_folder) if p.strip()]
 
@@ -108,7 +95,6 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     if cons_match:
         consultant_name = cons_match.group(1).strip().splitlines()[0]
 
-    # 3. Extract Unit Quantities per equipment type
     quantities = {eq: None for eq in EQUIPMENT_COLS}
     for eq in EQUIPMENT_COLS:
         escaped_eq = re.escape(eq)
@@ -136,105 +122,66 @@ def parse_folder_metadata(folder_name: str, combined_text: str) -> dict:
     }
 
 
-def process_multiple_zips(uploaded_zips) -> tuple[list[dict], list[dict], list[dict]]:
+def ingest_folder_files(files_payload: list[dict]):
     """
-    Merges multiple uploaded zip files into one deduplicated record list,
-    skipping duplicate GO references across all uploaded archives.
+    Processes files from a selected folder, skips duplicate GO references,
+    and appends unique rows to st.session_state.extracted_rows.
     """
-    extracted_rows = []
-    skipped_log = []
-    archive_summary = []
-    seen_go_numbers = set()
+    if not files_payload:
+        return
 
-    progress_bar = st.progress(0, text="Preparing multi-zip batch...")
-    total_zips = len(uploaded_zips)
+    # Group files by their top-level selected folder name
+    grouped_folders: dict[str, list[tuple[str, bytes]]] = {}
+    for item in files_payload:
+        rel_path = item.get("relPath", "")
+        fname = item.get("name", "file")
+        b64_data = item.get("dataBase64", "")
+        if not b64_data:
+            continue
 
-    for zip_idx, uploaded_zip in enumerate(uploaded_zips):
-        tmp_path = None
-        zip_extracted_count = 0
-        zip_skipped_count = 0
-        zip_size_mb = uploaded_zip.size / (1024 * 1024)
+        parts = [p for p in rel_path.split("/") if p and not p.startswith("__MACOSX")]
+        if fname.startswith("."):
+            continue
 
-        try:
-            progress_bar.progress(
-                int((zip_idx / total_zips) * 100),
-                text=f"Processing {uploaded_zip.name} ({zip_idx + 1} of {total_zips})...",
-            )
-            tmp_path = stream_upload_to_temp_zip(uploaded_zip)
+        folder_name = parts[0] if parts else "Selected_Folder"
+        file_bytes = base64.b64decode(b64_data)
+        grouped_folders.setdefault(folder_name, []).append((fname, file_bytes))
 
-            folders_files: dict[str, list[tuple[str, bytes]]] = {}
-            with zipfile.ZipFile(tmp_path, "r") as zf:
-                for info in zf.infolist():
-                    if info.is_dir():
-                        continue
-                    parts = [p for p in info.filename.split("/") if p and not p.startswith("__MACOSX")]
-                    if not parts or parts[-1].startswith("."):
-                        continue
+    added_count = 0
+    for folder_name, files in sorted(grouped_folders.items()):
+        combined_text = ""
+        for fname, fbytes in files:
+            combined_text += f"\n--- {fname} ---\n" + extract_text_from_bytes(fname, fbytes)
 
-                    if len(parts) >= 3:
-                        folder_key = parts[-2]
-                    elif len(parts) == 2:
-                        folder_key = parts[0]
-                    else:
-                        folder_key = os.path.splitext(parts[0])[0]
+        record = parse_folder_metadata(folder_name, combined_text)
+        record["source_folder"] = folder_name
+        go_ref = record["go_number"]
 
-                    folders_files.setdefault(folder_key, []).append((parts[-1], zf.read(info.filename)))
-
-            for folder_name, files in sorted(folders_files.items()):
-                combined_text = ""
-                for fname, fbytes in files:
-                    combined_text += f"\n--- {fname} ---\n" + extract_text_from_bytes(fname, fbytes)
-
-                record = parse_folder_metadata(folder_name, combined_text)
-                record["source_zip"] = uploaded_zip.name
-                record["source_folder"] = folder_name
-                go_ref = record["go_number"]
-
-                if not go_ref:
-                    zip_skipped_count += 1
-                    skipped_log.append({
-                        "Zip File": uploaded_zip.name,
-                        "Folder": folder_name,
-                        "GO Reference": "N/A",
-                        "Reason": "No GO Reference found",
-                    })
-                    continue
-
-                if go_ref in seen_go_numbers:
-                    zip_skipped_count += 1
-                    skipped_log.append({
-                        "Zip File": uploaded_zip.name,
-                        "Folder": folder_name,
-                        "GO Reference": go_ref,
-                        "Reason": "Duplicate GO Reference skipped",
-                    })
-                    continue
-
-                seen_go_numbers.add(go_ref)
-                extracted_rows.append(record)
-                zip_extracted_count += 1
-
-            archive_summary.append({
-                "Zip File": uploaded_zip.name,
-                "Size (MB)": round(zip_size_mb, 2),
-                "Folders Found": len(folders_files),
-                "Added": zip_extracted_count,
-                "Skipped": zip_skipped_count,
+        if not go_ref:
+            st.session_state.skipped_log.append({
+                "Folder": folder_name,
+                "GO Reference": "N/A",
+                "Reason": "No GO Reference found",
             })
+            continue
 
-        finally:
-            if tmp_path and os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        if go_ref in st.session_state.seen_go_numbers:
+            st.session_state.skipped_log.append({
+                "Folder": folder_name,
+                "GO Reference": go_ref,
+                "Reason": "Duplicate GO Reference skipped",
+            })
+            continue
 
-    progress_bar.progress(100, text=f"Completed {total_zips} zip file(s).")
-    return extracted_rows, skipped_log, archive_summary
+        st.session_state.seen_go_numbers.add(go_ref)
+        st.session_state.extracted_rows.append(record)
+        added_count += 1
+
+    st.session_state.processed_batches += 1
+    st.success(f"Processed folder batch #{st.session_state.processed_batches}: added {added_count} unique GO row(s).")
 
 
 def copy_row_style(ws, src_row: int, dst_row: int, max_col: int = 22):
-    """Copies cell formatting from template row 7 to newly added rows."""
     for col in range(1, max_col + 1):
         src_cell = ws.cell(src_row, col)
         dst_cell = ws.cell(dst_row, col)
@@ -247,7 +194,6 @@ def copy_row_style(ws, src_row: int, dst_row: int, max_col: int = 22):
 
 
 def build_excel_from_template(records: list[dict], engineer_name: str, template_path: str = "format.xlsx") -> bytes:
-    """Populates a single merged IOM sheet in format.xlsx from all deduplicated records."""
     wb = openpyxl.load_workbook(template_path)
     ws = wb["IOM"]
 
@@ -288,90 +234,127 @@ def build_excel_from_template(records: list[dict], engineer_name: str, template_
     return output.getvalue()
 
 
-# --- Streamlit UI ---
-st.title("📊 GO Project & Unit Extractor (Multi-Zip up to 2 GB)")
+st.title("📁 GO Folder Extractor (Folder-by-Folder List)")
 st.markdown(
-    "Select **two or more `.zip` files** (up to **2048 MB / 2 GB** combined) to merge their "
-    "unique GO folders into **one single Excel file**, skipping duplicate GO references across all zips."
+    "Select a **folder** to extract its GO number and details into the list below. "
+    "You can **select another folder next** to keep appending unique GO rows until you download the Excel file."
 )
 
 with st.sidebar:
     st.header("Settings")
     engineer_name = st.text_input("Engineer Name", value="SAHUBAR SATHICK")
-    st.caption(f"Combined limit: **{MAX_TOTAL_MB} MB (2 GB)**")
-    st.info("Keep `.streamlit/config.toml` (`maxUploadSize = 2048`) and `format.xlsx` in your repo root.")
+    if st.button("Clear All Accumulated Rows", type="secondary"):
+        st.session_state.extracted_rows = []
+        st.session_state.seen_go_numbers = set()
+        st.session_state.skipped_log = []
+        st.session_state.processed_batches = 0
+        st.rerun()
 
-uploaded_zips = st.file_uploader(
-    "Select 2 or more Zipped Folders (.zip) — Up to 2 GB total",
-    type=["zip"],
-    accept_multiple_files=True,
-)
+# HTML folder picker using webkitdirectory (no file-uploader size cap)
+folder_picker_html = """
+<div style="padding: 12px; border: 1px dashed #666; border-radius: 8px;">
+  <label style="font-weight: 600; display: block; margin-bottom: 8px;">
+    Select a Folder (no size limit enforced by picker):
+  </label>
+  <input id="folderInput" type="file" webkitdirectory directory multiple />
+  <div id="statusMsg" style="margin-top: 8px; font-size: 0.9rem; color: #aaa;"></div>
+</div>
+<script>
+const input = document.getElementById("folderInput");
+const statusMsg = document.getElementById("statusMsg");
 
-if uploaded_zips:
-    total_size_bytes = sum(f.size for f in uploaded_zips)
-    total_size_mb = total_size_bytes / (1024 * 1024)
+function sendToStreamlit(payload) {
+  window.parent.postMessage({
+    isStreamlitMessage: true,
+    type: "streamlit:setComponentValue",
+    value: payload
+  }, "*");
+}
 
-    st.caption(
-        f"Selected **{len(uploaded_zips)}** zip file(s) — Combined size: **{total_size_mb:.2f} MB** / {MAX_TOTAL_MB} MB"
-    )
+input.addEventListener("change", async (event) => {
+  const files = Array.from(event.target.files || []);
+  if (!files.length) return;
+  statusMsg.textContent = `Reading ${files.length} file(s) from selected folder...`;
 
-    if total_size_mb > MAX_TOTAL_MB:
-        st.error(
-            f"Combined upload size ({total_size_mb:.2f} MB) exceeds the {MAX_TOTAL_MB} MB (2 GB) limit. "
-            "Remove one or more zip files and try again."
+  const encoded = [];
+  for (const file of files) {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    let binary = "";
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+    }
+    encoded.push({
+      name: file.name,
+      relPath: file.webkitRelativePath || file.name,
+      dataBase64: btoa(binary)
+    });
+  }
+
+  statusMsg.textContent = `Sending ${encoded.length} file(s) to app...`;
+  sendToStreamlit({ batchId: Date.now() + "_" + Math.random(), files: encoded });
+});
+</script>
+"""
+
+picker_value = components.html(folder_picker_html, height=120)
+
+# Prevent re-ingesting the same component payload on unrelated reruns
+if isinstance(picker_value, dict) and picker_value.get("batchId"):
+    last_batch = st.session_state.get("_last_batch_id")
+    if picker_value["batchId"] != last_batch:
+        st.session_state["_last_batch_id"] = picker_value["batchId"]
+        ingest_folder_files(picker_value.get("files", []))
+        st.rerun()
+
+col1, col2, col3 = st.columns(3)
+col1.metric("Folders Added", st.session_state.processed_batches)
+col2.metric("Accumulated GO Rows", len(st.session_state.extracted_rows))
+col3.metric("Duplicates / Skipped", len(st.session_state.skipped_log))
+
+if st.session_state.extracted_rows:
+    st.subheader("Accumulated GO List (Select another folder above to keep adding)")
+    preview_data = [
+        {
+            "Source Folder": r.get("source_folder", ""),
+            "GO Number": r["go_number"],
+            "Project Name": r["project_name"],
+            "Consultant Name": r["consultant_name"],
+            "Contractor Name": r["contractor_name"],
+            **{k: (v if v is not None else 0) for k, v in r["quantities"].items()},
+        }
+        for r in st.session_state.extracted_rows
+    ]
+
+    edited_df = st.data_editor(pd.DataFrame(preview_data), use_container_width=True, num_rows="dynamic")
+
+    final_records = [
+        {
+            "go_number": str(row["GO Number"]).strip(),
+            "project_name": str(row["Project Name"]).strip(),
+            "consultant_name": str(row["Consultant Name"]).strip(),
+            "contractor_name": str(row["Contractor Name"]).strip(),
+            "quantities": {
+                eq: (int(row[eq]) if pd.notna(row[eq]) and int(row[eq]) > 0 else None)
+                for eq in EQUIPMENT_COLS
+            },
+        }
+        for _, row in edited_df.iterrows()
+    ]
+
+    if os.path.exists("format.xlsx"):
+        excel_bytes = build_excel_from_template(final_records, engineer_name)
+        st.download_button(
+            label="⬇️ Download Excel File",
+            data=excel_bytes,
+            file_name=f"GO_List_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary",
         )
-    elif not os.path.exists("format.xlsx"):
-        st.error("Template file `format.xlsx` not found in the repository root.")
     else:
-        records, skipped, archive_summary = process_multiple_zips(uploaded_zips)
+        st.error("Template file `format.xlsx` not found in the repository root.")
 
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Zip Files Merged", len(uploaded_zips))
-        col2.metric("Unique GO Rows in Excel", len(records))
-        col3.metric("Duplicates / Skipped", len(skipped))
-
-        if records:
-            st.subheader("Merged Preview (Editable before export)")
-            preview_data = [
-                {
-                    "Source Zip": r.get("source_zip", ""),
-                    "GO Number": r["go_number"],
-                    "Project Name": r["project_name"],
-                    "Consultant Name": r["consultant_name"],
-                    "Contractor Name": r["contractor_name"],
-                    **{k: (v if v is not None else 0) for k, v in r["quantities"].items()},
-                }
-                for r in records
-            ]
-
-            edited_df = st.data_editor(pd.DataFrame(preview_data), use_container_width=True, num_rows="dynamic")
-
-            final_records = [
-                {
-                    "go_number": str(row["GO Number"]).strip(),
-                    "project_name": str(row["Project Name"]).strip(),
-                    "consultant_name": str(row["Consultant Name"]).strip(),
-                    "contractor_name": str(row["Contractor Name"]).strip(),
-                    "quantities": {
-                        eq: (int(row[eq]) if pd.notna(row[eq]) and int(row[eq]) > 0 else None)
-                        for eq in EQUIPMENT_COLS
-                    },
-                }
-                for _, row in edited_df.iterrows()
-            ]
-
-            excel_bytes = build_excel_from_template(final_records, engineer_name)
-            st.download_button(
-                label="⬇️ Download Single Merged Excel Sheet",
-                data=excel_bytes,
-                file_name=f"Merged_IOM_Report_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
-                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-                type="primary",
-            )
-
-        with st.expander("View Per-Zip Batch Summary"):
-            st.dataframe(pd.DataFrame(archive_summary), use_container_width=True)
-
-        if skipped:
-            with st.expander("View Skipped Folders & Duplicate GO References"):
-                st.dataframe(pd.DataFrame(skipped), use_container_width=True)
+if st.session_state.skipped_log:
+    with st.expander("View Skipped Folders & Duplicate GO References"):
+        st.dataframe(pd.DataFrame(st.session_state.skipped_log), use_container_width=True)
